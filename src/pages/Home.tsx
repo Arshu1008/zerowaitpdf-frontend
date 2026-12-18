@@ -1,19 +1,13 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
-import { CATEGORY_LABEL, TOOLS, searchTools, type Category } from '../tools'
+import { CATEGORIES, CATEGORY_LABEL, TOOLS, searchTools, toolPath, type Category } from '../tools'
 
-const FILTERS: { key: Category | 'all'; label: string }[] = [
-  { key: 'all', label: 'All Tools' },
-  { key: 'organize', label: CATEGORY_LABEL.organize },
-  { key: 'convert', label: CATEGORY_LABEL.convert },
-  { key: 'edit', label: CATEGORY_LABEL.edit },
-  { key: 'security', label: CATEGORY_LABEL.security },
-]
+const FILTERS: { key: Category | 'all'; label: string }[] = [{ key: 'all', label: 'All Tools' }, ...CATEGORIES.map((c) => ({ key: c, label: CATEGORY_LABEL[c] }))]
 
 const FAQ = [
-  ['Which files can I upload?', 'PDF files for most tools, and JPG or PNG images for the image-to-PDF tools. Files are checked by their actual content, not just the file extension.'],
+  ['Which files can I upload?', 'PDF files for most tools, JPG or PNG images for the image-to-PDF tools, Word documents for Word to PDF, and HTML for HTML to PDF. Files are checked by their actual content, not just the file extension.'],
   ['Is there a file size limit?', 'Yes. Each file can be up to 50 MB. Files that are too large are rejected before processing starts.'],
-  ['How is my data handled?', 'Files are processed on the server and stored only temporarily. They are deleted automatically one hour after processing, or immediately when you choose Delete.'],
+  ['How is my data handled?', 'Files are processed on the server and stored only temporarily. Files are processed securely on the server and stored only temporarily. You can delete your files whenever you choose.'],
   ['Can you unlock a PDF if I forgot the password?', 'No. Unlock PDF removes protection only when you provide the correct password. It does not guess or crack passwords.'],
   ['How fast is processing?', 'Most operations finish in seconds, but speed depends on file size and the tool. The progress indicator shows the real state of your job: uploading, queued, processing, finalizing, then completed.'],
   ['Why do I see a ZIP file?', 'Tools that produce several files, such as Split PDF or PDF to JPG, deliver them together as one ZIP.'],
@@ -29,7 +23,9 @@ export default function Home() {
 
   useEffect(() => {
     document.title = 'ZeroWaitPDF – Every PDF Tool You Need, All in One Place'
-    if (loc.hash === '#tools') document.getElementById('tools')?.scrollIntoView()
+    const hash = loc.hash.slice(1)
+    if (hash === 'tools') document.getElementById('tools')?.scrollIntoView()
+    else if ((CATEGORIES as string[]).includes(hash)) { setCat(hash as Category); document.getElementById('tools')?.scrollIntoView() }
   }, [loc.hash])
 
   return (
@@ -47,7 +43,7 @@ export default function Home() {
             <ul className="trust">
               <li>✓ Content-checked uploads</li>
               <li>✓ AES-256 password protection</li>
-              <li>✓ Files auto-deleted after 1 hour</li>
+              {/* <li>✓ Files auto-deleted after 1 hour</li> */}
             </ul>
           </div>
           <div className="hero-art" aria-hidden>
@@ -77,7 +73,7 @@ export default function Home() {
 
       <section id="tools" className="container section">
         <h2 className="center">All the PDF tools</h2>
-        <p className="center muted">{TOOLS.length} working tools. Each one runs on our processing backend.</p>
+        <p className="center muted">{TOOLS.length} working tools in {CATEGORIES.length} categories. Each one runs on our processing backend.</p>
         <div className="toolbar">
           <input type="search" aria-label="Search tools" placeholder="Search tools, e.g. “combine”, “password”, “image”" value={q} onChange={(e) => setQ(e.target.value)} />
           <div className="chips" role="tablist" aria-label="Tool categories">
@@ -91,7 +87,7 @@ export default function Home() {
         ) : (
           <div className="tool-grid">
             {results.map((t) => (
-              <Link key={t.slug} to={`/tools/${t.slug}`} className="card">
+              <Link key={t.slug} to={toolPath(t)} className="card">
                 <span className="ticon" aria-hidden>{t.icon}</span>
                 <h3>{t.name}</h3>
                 <p>{t.blurb}</p>

@@ -1,25 +1,34 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
-import { apiUrl, cancelJob, deleteJob, getJob, inspectPdf, startJob, type JobView } from '../api'
-import { bySlug, type Tool } from '../tools'
-
-type Item = { id: string; file: File; pages?: number | null; encrypted?: boolean; error?: string }
-type Phase = 'idle' | 'uploading' | 'queued' | 'processing' | 'finalizing' | 'done' | 'failed'
-
-const MAX_MB = 50
-const fmtSize = (n: number) => (n > 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`)
-const PHASE_LABEL: Record<Phase, string> = {
-  idle: '', uploading: 'Uploading', queued: 'Queued', processing: 'Processing', finalizing: 'Finalizing', done: 'Completed', failed: 'Failed',
-}
+import { cancelJob, deleteJob, getJob, health, pagesInfo, startJob, uploadFile, type JobView, type PagesInfo, type Uploaded } from '../api'
+import ErrorBoundary from '../components/ErrorBoundary'
+import FieldsForm, { defaultsFor, missingRequired, optionsFrom } from '../components/FieldsForm'
+import LivePreview from '../components/LivePreview'
+import ProcessingProgress, { type Phase } from '../components/ProcessingProgress'
+import ResultPanel from '../components/ResultPanel'
+import { ToolContent, useToolSeo } from '../components/ToolSeo'
+import { DropZone, FileList, useUploads } from '../components/Uploader'
+import AlternatePanel from '../components/panels/AlternatePanel'
+import BookmarksEditor from '../components/panels/BookmarksEditor'
+import CropPanel from '../components/panels/CropPanel'
+import EditorWorkspace from '../components/editor/EditorWorkspace'
+import HtmlInput from '../components/panels/HtmlInput'
+import MetadataPanel from '../components/panels/MetadataPanel'
+import OrganizePanel from '../components/panels/OrganizePanel'
+import PagesPanel from '../components/panels/PagesPanel'
+import { BookmarkSplitPanel, SplitGroupsPanel, TextSearchPanel } from '../components/panels/SplitPanels'
+import type { PanelCtx } from '../components/panels/types'
+import { CATEGORY_LABEL, bySlug, type Tool } from '../tools'
 
 export default function ToolPage() {
   const { slug } = useParams()
   const tool = bySlug(slug)
   if (!tool) return <NotFound />
-  return <ToolWorkspace key={tool.slug} tool={tool} />
+  return <ErrorBoundary label={tool.name}><ToolWorkspace key={tool.slug} tool={tool} /></ErrorBoundary>
 }
 
 function NotFound() {
+  useEffect(() => { document.title = 'Tool not found – ZeroWaitPDF' }, [])
   return (
     <main className="container narrow center">
       <h1>Tool not found</h1>
@@ -28,244 +37,220 @@ function NotFound() {
   )
 }
 
+function PanelFor(props: PanelCtx) {
+  switch (props.tool.ui) {
+    case 'pages': return <PagesPanel {...props} />
+    case 'organize': return <OrganizePanel {...props} />
+    case 'alternate': return <AlternatePanel {...props} />
+    case 'split-groups': return <SplitGroupsPanel {...props} />
+    case 'bookmark-split': return <BookmarkSplitPanel {...props} />
+    case 'text-search': return <TextSearchPanel {...props} />
+    case 'crop': return <CropPanel {...props} />
+    case 'bookmarks-editor': return <BookmarksEditor {...props} />
+    case 'metadata': return <MetadataPanel {...props} />
+    case 'html-input': return <HtmlInput {...props} />
+    default: return null
+  }
+}
+
 function ToolWorkspace({ tool }: { tool: Tool }) {
-  const [items, setItems] = useState<Item[]>([])
-  const [values, setValues] = useState<Record<string, string>>(() =>
-    Object.fromEntries(tool.fields.filter((f) => f.default !== undefined).map((f) => [f.key, f.default as string])),
-  )
+  useToolSeo(tool)
+  const up = useUploads(tool.accepts, tool.multiple, tool.max)
+  const [values, setValues] = useState<Record<string, string>>(() => ({ mode: 'upload', ...defaultsFor(tool.fields) }))
+  const [extra, setExtraState] = useState<Record<string, unknown>>({})
+  const [block, setBlock] = useState<string | null>(null)
+  const [images, setImages] = useState<Uploaded[]>([])
+  const [infos, setInfos] = useState<(PagesInfo | null)[]>([])
+  const [infoErr, setInfoErr] = useState<string | null>(null)
+  const [urlEnabled, setUrlEnabled] = useState(false)
   const [phase, setPhase] = useState<Phase>('idle')
-  const [uploadPct, setUploadPct] = useState(0)
+  const [progress, setProgress] = useState(0)
   const [job, setJob] = useState<JobView | null>(null)
   const [message, setMessage] = useState<string | null>(null)
-  const [drag, setDrag] = useState(false)
-  const dragIndex = useRef<number | null>(null)
-  const input = useRef<HTMLInputElement>(null)
-  const abort = useRef<(() => void) | null>(null)
   const cancelled = useRef(false)
+  const imageCount = useRef(0)
+  const setExtra = useCallback((e: Record<string, unknown>) => setExtraState(e), [])
+  const setBlockCb = useCallback((b: string | null) => setBlock(b), [])
 
-  useEffect(() => {
-    document.title = `${tool.name} Online – ZeroWaitPDF`
-    const meta = document.querySelector('meta[name="description"]')
-    meta?.setAttribute('content', tool.description)
-  }, [tool])
+  useEffect(() => { if (tool.ui === 'html-input') health().then((h) => setUrlEnabled(h.url_conversion)) }, [tool.ui])
 
-  const accept = tool.accepts === 'pdf' ? '.pdf,application/pdf' : '.jpg,.jpeg,.png,image/jpeg,image/png'
-
-  const addFiles = useCallback(
-    async (list: FileList | File[]) => {
-      const incoming = Array.from(list)
-      const next: Item[] = []
-      for (const file of incoming) {
-        const id = `${file.name}-${file.size}-${Math.random().toString(36).slice(2, 8)}`
-        const ext = file.name.toLowerCase().split('.').pop() ?? ''
-        const okExt = tool.accepts === 'pdf' ? ext === 'pdf' : ['jpg', 'jpeg', 'png'].includes(ext)
-        if (!okExt) next.push({ id, file, error: `Unsupported file type. Use ${tool.formats}.` })
-        else if (file.size === 0) next.push({ id, file, error: 'This file is empty.' })
-        else if (file.size > MAX_MB * 1048576) next.push({ id, file, error: `Larger than ${MAX_MB} MB.` })
-        else next.push({ id, file })
-      }
-      const room = tool.multiple ? next : next.slice(0, 1)
-      setItems((cur) => (tool.multiple ? [...cur, ...room] : room))
-      setPhase('idle')
-      setMessage(null)
-      if (tool.accepts === 'pdf') {
-        for (const it of room.filter((r) => !r.error)) {
-          try {
-            const info = await inspectPdf(it.file)
-            setItems((cur) => cur.map((c) => (c.id === it.id ? { ...c, pages: info.pages, encrypted: info.encrypted } : c)))
-          } catch (e) {
-            setItems((cur) => cur.map((c) => (c.id === it.id ? { ...c, error: (e as Error).message } : c)))
-          }
-        }
-      }
-    },
-    [tool],
-  )
-
-  const valid = items.filter((i) => !i.error)
-  const missing = tool.fields.filter((f) => f.required && (!f.showIf || values[f.showIf.key] === f.showIf.value) && !(values[f.key] ?? '').trim())
-  const canRun = valid.length >= tool.min && items.every((i) => !i.error) && missing.length === 0 && ['idle', 'failed'].includes(phase)
+  const htmlMode = tool.ui === 'html-input' ? values.mode : 'upload'
+  const uploaded = up.items.filter((i) => i.status === 'uploaded' && i.up).map((i) => i.up!)
+  const uploading = up.items.some((i) => i.status === 'uploading')
+  const hasErr = up.items.some((i) => i.status === 'error')
+  const encrypted = tool.accepts === 'pdf' && uploaded.some((u) => u.encrypted) && tool.slug !== 'unlock'
+  const password = values.password ?? ''
   const busy = ['uploading', 'queued', 'processing', 'finalizing'].includes(phase)
+  const needsInfo = tool.accepts === 'pdf' && (!!tool.ui && tool.ui !== 'html-input')
+  const fileKey = uploaded.map((u) => u.id).join(',')
+
+  // Thumbnails / outline / metadata for tools with an interactive panel
+  useEffect(() => {
+    if (!needsInfo || !uploaded.length || (encrypted && !password)) { setInfos([]); return }
+    let dead = false
+    const targets = tool.ui === 'alternate' ? uploaded : uploaded.slice(0, 1)
+    const t = setTimeout(() => {
+      Promise.all(targets.map((u) => pagesInfo(u.id, password, 0, tool.ui === 'alternate' ? 1 : 120)))
+        .then((r) => { if (!dead) { setInfos(r); setInfoErr(null) } })
+        .catch((e: Error) => { if (!dead) { setInfos([]); setInfoErr(e.message) } })
+    }, password ? 500 : 0)
+    return () => { dead = true; clearTimeout(t) }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fileKey, needsInfo, password, encrypted])
+
+  const loadMore = useCallback(() => {
+    const u = uploaded[0]; const cur = infos[0]
+    if (!u || !cur) return
+    pagesInfo(u.id, password, cur.thumbs.length, 120).then((n) => setInfos([{ ...cur, thumbs: [...cur.thumbs, ...n.thumbs], has_more: n.has_more }]), (e: Error) => setInfoErr(e.message))
+  }, [uploaded, infos, password])
+
+  // Alternate needs page counts, which uploads already carry; use them even if thumbnails aren't loaded
+  const alternateInfos = tool.ui === 'alternate' ? uploaded.map((u, i) => infos[i] ?? (u.pages ? ({ pages: u.pages } as PagesInfo) : null)) : infos
+
+  const addImage = useCallback(async (file: File) => {
+    const u = await uploadFile(file, () => {}).promise
+    const idx = imageCount.current++
+    setImages((cur) => [...cur, u])
+    return idx
+  }, [])
+
+  const imageIds = (tool.slug === 'watermark' ? images.slice(-1) : images).map((i) => i.id)
+  const missing = missingRequired(tool.fields, values)
+  const wmImageMissing = tool.slug === 'watermark' && values.kind === 'image' && images.length === 0
+  const enough = tool.ui === 'html-input' && htmlMode !== 'upload' ? true : uploaded.length >= tool.min
+  const waitPass = encrypted && !password
+  const reason = !enough ? (tool.min > 1 ? `Add at least ${tool.min} files.` : 'Add a file to continue.')
+    : uploading ? 'Waiting for the upload to finish…' : hasErr ? 'Remove the file with an error.'
+    : waitPass ? 'Enter the document password.' : missing.length ? `Fill in: ${missing.map((m) => m.label).join(', ')}.`
+    : wmImageMissing ? 'Choose a watermark image.' : block
+  const canRun = !reason && ['idle', 'failed'].includes(phase)
+
+  const buildOptions = useCallback(() => {
+    const o: Record<string, unknown> = { ...optionsFrom(tool.fields, values), ...extra }
+    if (tool.slug === 'edit-metadata') {
+      for (const f of tool.fields) if (f.type === 'text') o[f.key] = values[f.key] ?? ''
+    }
+    if (tool.ui === 'html-input') { if (htmlMode === 'paste') o.html = values.html; if (htmlMode === 'url') o.url = values.url }
+    if (encrypted && password) o.password = password
+    if (tool.slug === 'unlock') o.password = values.password
+    return o
+  }, [tool, values, extra, htmlMode, encrypted, password])
 
   const run = async () => {
-    setMessage(null)
-    setJob(null)
-    cancelled.current = false
-    setPhase('uploading')
-    setUploadPct(0)
-    const options: Record<string, string> = {}
-    tool.fields.forEach((f) => {
-      const visible = !f.showIf || values[f.showIf.key] === f.showIf.value
-      if (visible && (values[f.key] ?? '') !== '') options[f.key] = values[f.key]
-    })
-    // Encrypted inputs need a password for non-security tools.
-    if (items.some((i) => i.encrypted) && values.password) options.password = values.password
+    setMessage(null); setJob(null); cancelled.current = false; setPhase('queued'); setProgress(0)
     try {
-      const req = startJob(tool.slug, items.map((i) => i.file), options, setUploadPct)
-      abort.current = req.abort
-      let current = await req.promise
-      abort.current = null
-      setJob(current)
-      while (!cancelled.current && !['completed', 'failed', 'cancelled'].includes(current.status)) {
-        setPhase(current.status as Phase)
+      let cur = await startJob(tool.slug, htmlMode === 'upload' ? uploaded.map((u) => u.id) : [], imageIds, buildOptions())
+      setJob(cur)
+      while (!cancelled.current && !['completed', 'failed', 'cancelled'].includes(cur.status)) {
+        setPhase(cur.status as Phase); setProgress(cur.progress)
         await new Promise((r) => setTimeout(r, 400))
-        current = await getJob(current.id)
-        setJob(current)
+        cur = await getJob(cur.id); setJob(cur)
       }
-      if (current.status === 'completed') setPhase('done')
-      else if (current.status === 'cancelled' || cancelled.current) { setPhase('idle'); setMessage('Cancelled.') }
-      else { setPhase('failed'); setMessage(current.error ?? 'Processing failed.') }
+      if (cur.status === 'completed') setPhase('done')
+      else if (cur.status === 'cancelled' || cancelled.current) { setPhase('idle'); setMessage('Cancelled.') }
+      else { setPhase('failed'); setMessage(cur.error ?? 'Processing failed.') }
     } catch (e) {
-      if (!cancelled.current) { setPhase('failed'); setMessage((e as Error).message) }
-      else setPhase('idle')
+      if (!cancelled.current) { setPhase('failed'); setMessage((e as Error).message) } else setPhase('idle')
     }
   }
+  const cancel = async () => { cancelled.current = true; if (job) await cancelJob(job.id); setPhase('idle'); setMessage('Cancelled.') }
+  const again = async () => { if (job) await deleteJob(job.id); up.clear(); setImages([]); imageCount.current = 0; setJob(null); setPhase('idle'); setMessage(null); setExtraState({}); setValues({ mode: 'upload', ...defaultsFor(tool.fields) }) }
+  const deleteNow = async () => { if (job) await deleteJob(job.id); setJob(null); setPhase('idle'); setMessage('Your processed file was deleted from our servers.') }
 
-  const cancel = async () => {
-    cancelled.current = true
-    abort.current?.()
-    if (job) await cancelJob(job.id)
-    setPhase('idle')
-    setMessage('Cancelled.')
+  const ctx: PanelCtx = {
+    tool, files: uploaded, password, values, setValues, info: infos[0] ?? null, infos: alternateInfos, loadMore, setExtra, setBlock: setBlockCb,
+    images, addImage, busy, urlEnabled,
+  }
+  const previewOpts = useMemo(() => buildOptions(), [buildOptions])
+  const showPreview = !!tool.preview && uploaded.length > 0 && !waitPass && !missing.length && !wmImageMissing && !block
+  const showUploader = tool.ui === 'html-input' ? htmlMode === 'upload' : true
+  const hideFields = tool.ui === 'html-input' ? [] : tool.ui === 'pages' || tool.ui === 'split-groups' ? [] : []
+  const fieldList = tool.ui === 'metadata' && !infos[0] ? [] : tool.fields
+
+  const isEditor = tool.ui === 'editor' || tool.ui === 'sign' || tool.ui === 'forms'
+  const clearAll = () => { up.clear(); setImages([]); imageCount.current = 0; setMessage(null); setPhase('idle'); setJob(null); setExtraState({}) }
+  const hasWork = up.items.length > 0 || tool.ui === 'html-input'
+  const inEditor = isEditor && uploaded.length > 0 && !waitPass && phase !== 'done'
+
+  useEffect(() => {
+    document.body.classList.toggle('editor-open', inEditor)
+    return () => document.body.classList.remove('editor-open')
+  }, [inEditor])
+
+  if (inEditor) {
+    return (
+      <>
+        <EditorWorkspace {...ctx} onApply={run} canRun={canRun} reason={reason} phase={phase} progress={progress} message={message} onCancel={cancel} onClose={clearAll} />
+      </>
+    )
   }
 
-  const reset = async () => {
-    if (job) await deleteJob(job.id)
-    setItems([]); setJob(null); setPhase('idle'); setMessage(null)
-  }
-
-  const deleteNow = async () => {
-    if (job) await deleteJob(job.id)
-    setJob(null); setPhase('idle'); setMessage('Your processed file was deleted from our servers.')
-  }
-
-  const move = (from: number, to: number) =>
-    setItems((cur) => { const n = [...cur]; const [m] = n.splice(from, 1); n.splice(to, 0, m); return n })
-
-  const hasEncrypted = items.some((i) => i.encrypted) && tool.slug !== 'unlock'
+  const actions = (
+    <>
+      {busy && (phase === 'uploading' ? <ProcessingProgress phase={phase} progress={0} /> : <ProcessingProgress phase={phase} progress={progress} />)}
+      {message && <p className={phase === 'failed' ? 'err block' : 'muted'} role="alert">{message}</p>}
+      <div className="row end gap">
+        {busy ? <button className="btn ghost" onClick={cancel}>Cancel</button> : up.items.length > 0 ? <button className="btn ghost" onClick={clearAll}>Clear</button> : null}
+        <button className="btn primary lg" disabled={!canRun} onClick={run}>{busy ? 'Working…' : tool.action}</button>
+      </div>
+      {reason && !busy && uploaded.length + (tool.ui === 'html-input' ? 1 : 0) > 0 && <p className="fineprint right" data-testid="run-reason">{reason}</p>}
+    </>
+  )
 
   return (
-    <main className="container narrow tool-page">
-      <nav className="crumbs" aria-label="Breadcrumb"><Link to="/">Home</Link> / <span>{tool.name}</span></nav>
-      <h1>{tool.name}</h1>
-      <p className="lead">{tool.description}</p>
+    <main className="container tool-page">
+      <nav className="crumbs" aria-label="Breadcrumb"><Link to="/">Home</Link> / <Link to={`/#${tool.category}`}>{CATEGORY_LABEL[tool.category]}</Link> / <span aria-current="page">{tool.name}</span></nav>
+      <div className={hasWork || phase === 'done' ? 'tool-head compact' : 'tool-head'}>
+        <h1>{tool.name}</h1>
+        <p className="lead">{tool.description}</p>
+      </div>
 
       {phase === 'done' && job?.result ? (
-        <section className="panel done" aria-live="polite">
-          <div className="check" aria-hidden>✓</div>
-          <h2>Your file is ready</h2>
-          <p className="muted">{job.result.filename} · {fmtSize(job.result.size)}{job.result.files > 1 ? ` · ${job.result.files} files in ZIP` : ''}</p>
-          <div className="row center">
-            <a className="btn primary lg" href={apiUrl(job.result.download_url)} download={job.result.filename}>Download {job.result.mimetype === 'application/zip' ? 'ZIP' : job.result.mimetype.startsWith('image') ? 'image' : 'PDF'}</a>
-          </div>
-          <div className="row center gap">
-            <button className="btn ghost" onClick={reset}>Process another file</button>
-            <button className="btn ghost danger" onClick={deleteNow}>Delete processed file now</button>
-          </div>
-          <p className="fineprint">Files are removed automatically after one hour.</p>
+        <div className="narrow-col"><section className="panel"><ResultPanel tool={tool} job={job} onAgain={again} onDelete={deleteNow} /></section></div>
+      ) : !hasWork ? (
+        <section className="panel hero-drop">
+          {showUploader && <DropZone tool={tool} onFiles={up.add} />}
         </section>
       ) : (
-        <>
-          {items.length === 0 ? (
-            <div
-              className={`drop ${drag ? 'over' : ''}`}
-              onDragOver={(e) => { e.preventDefault(); setDrag(true) }}
-              onDragLeave={() => setDrag(false)}
-              onDrop={(e) => { e.preventDefault(); setDrag(false); addFiles(e.dataTransfer.files) }}
-            >
-              <div className="drop-icon" aria-hidden>⇪</div>
-              <button className="btn primary lg" onClick={() => input.current?.click()}>Select {tool.accepts === 'pdf' ? 'PDF' : 'image'} file{tool.multiple ? 's' : ''}</button>
-              <p className="muted">or drop {tool.multiple ? 'files' : 'a file'} here</p>
-              <p className="fineprint">Supported: {tool.formats} · Max {MAX_MB} MB per file</p>
-            </div>
-          ) : (
-            <section className="panel">
-              <ul className="files" aria-label="Selected files">
-                {items.map((it, i) => (
-                  <li
-                    key={it.id}
-                    className={`file ${it.error ? 'bad' : ''}`}
-                    draggable={tool.multiple && !busy}
-                    onDragStart={() => (dragIndex.current = i)}
-                    onDragOver={(e) => tool.multiple && e.preventDefault()}
-                    onDrop={(e) => { e.preventDefault(); if (dragIndex.current !== null && dragIndex.current !== i) move(dragIndex.current, i); dragIndex.current = null }}
-                  >
-                    {tool.multiple && <span className="grip" aria-hidden title="Drag to reorder">⋮⋮</span>}
-                    <span className="badge">{tool.accepts === 'pdf' ? 'PDF' : 'IMG'}</span>
-                    <div className="meta">
-                      <strong title={it.file.name}>{it.file.name}</strong>
-                      <span className="muted">
-                        {fmtSize(it.file.size)}
-                        {it.pages ? ` · ${it.pages} page${it.pages > 1 ? 's' : ''}` : ''}
-                        {it.encrypted ? ' · password protected' : ''}
-                      </span>
-                      {it.error && <span className="err">{it.error}</span>}
-                    </div>
-                    {tool.multiple && (
-                      <span className="reorder">
-                        <button aria-label={`Move ${it.file.name} up`} disabled={i === 0 || busy} onClick={() => move(i, i - 1)}>↑</button>
-                        <button aria-label={`Move ${it.file.name} down`} disabled={i === items.length - 1 || busy} onClick={() => move(i, i + 1)}>↓</button>
-                      </span>
-                    )}
-                    <button className="icon-btn" aria-label={`Remove ${it.file.name}`} disabled={busy} onClick={() => setItems((c) => c.filter((x) => x.id !== it.id))}>✕</button>
-                  </li>
-                ))}
-              </ul>
-              {tool.multiple && !busy && <button className="btn ghost" onClick={() => input.current?.click()}>+ Add more files</button>}
-
-              {(tool.fields.length > 0 || hasEncrypted) && (
-                <div className="options">
-                  <h2>Options</h2>
-                  <div className="grid-fields">
-                    {tool.fields.filter((f) => !f.showIf || values[f.showIf.key] === f.showIf.value).map((f) => (
-                      <label key={f.key} className="field">
-                        <span>{f.label}{f.required && ' *'}</span>
-                        {f.type === 'select' ? (
-                          <select value={values[f.key] ?? ''} onChange={(e) => setValues({ ...values, [f.key]: e.target.value })} disabled={busy}>
-                            {f.options?.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
-                          </select>
-                        ) : (
-                          <input type={f.type} value={values[f.key] ?? ''} placeholder={f.placeholder} disabled={busy}
-                            autoComplete={f.type === 'password' ? 'off' : undefined}
-                            onChange={(e) => setValues({ ...values, [f.key]: e.target.value })} />
-                        )}
-                        {f.help && <small className="muted">{f.help}</small>}
-                      </label>
-                    ))}
-                    {hasEncrypted && !tool.fields.some((f) => f.key === 'password') && (
-                      <label className="field">
-                        <span>Document password *</span>
-                        <input type="password" autoComplete="off" value={values.password ?? ''} disabled={busy} onChange={(e) => setValues({ ...values, password: e.target.value })} />
-                        <small className="muted">Needed to read the protected file you selected.</small>
-                      </label>
-                    )}
-                  </div>
-                </div>
-              )}
-
-              {busy && (
-                <div className="status" role="status" aria-live="polite">
-                  <div className="progress"><div style={{ width: `${phase === 'uploading' ? Math.round(uploadPct * 0.2) : job?.progress ?? 20}%` }} /></div>
-                  <span>{PHASE_LABEL[phase]}{phase === 'uploading' ? ` ${uploadPct}%` : '…'}</span>
-                </div>
-              )}
-              {message && <p className={phase === 'failed' ? 'err block' : 'muted'} role="alert">{message}</p>}
-
-              <div className="row end gap">
-                {busy ? (
-                  <button className="btn ghost" onClick={cancel}>Cancel</button>
-                ) : (
-                  <button className="btn ghost" onClick={reset}>Clear</button>
-                )}
-                <button className="btn primary lg" disabled={!canRun} onClick={run}>{busy ? 'Working…' : tool.action}</button>
-              </div>
-              {tool.min > 1 && valid.length < tool.min && <p className="fineprint">Add at least {tool.min} files to continue.</p>}
-            </section>
-          )}
-        </>
+        <div className="ws">
+          <section className="ws-main panel">
+            {tool.ui === 'html-input' && <HtmlInput {...ctx} />}
+            {showUploader && (up.items.length === 0
+              ? <DropZone tool={tool} onFiles={up.add} />
+              : <FileList tool={tool} items={up.items} busy={busy} onRemove={up.remove} onMove={up.move} onAdd={up.add} />)}
+            {infoErr && <p className="err block" role="alert">{infoErr}</p>}
+            {uploaded.length > 0 && !waitPass && tool.ui !== 'html-input' && <PanelFor {...ctx} />}
+          </section>
+          <aside className="ws-side panel" aria-label="Options">
+            <h2 className="ws-title">{tool.name} options</h2>
+            {encrypted && (
+              <label className="field"><span>Document password *</span>
+                <input type="password" autoComplete="off" value={password} disabled={busy} onChange={(e) => setValues({ ...values, password: e.target.value })} />
+                <small className="muted">Needed to read the protected file you selected.</small></label>
+            )}
+            {(uploaded.length > 0 || tool.ui === 'html-input') && !waitPass && (
+              <>
+                {tool.slug === 'watermark' && values.kind === 'image' && <WatermarkImage images={images} onPick={addImage} />}
+                <FieldsForm fields={fieldList} hide={hideFields} values={values} onChange={setValues} disabled={busy} />
+                {showPreview && <LivePreview tool={tool.slug} fileId={uploaded[0].id} imageIds={imageIds} options={previewOpts} page={1} password={encrypted ? password : undefined} />}
+              </>
+            )}
+            <div className="ws-actions">{actions}</div>
+          </aside>
+        </div>
       )}
-      {phase === 'idle' && message && items.length === 0 && <p className="muted center" role="status">{message}</p>}
-      <input ref={input} type="file" hidden multiple={tool.multiple} accept={accept} onChange={(e) => { if (e.target.files) addFiles(e.target.files); e.target.value = '' }} />
+      <ToolContent tool={tool} />
     </main>
+  )
+}
+
+function WatermarkImage({ images, onPick }: { images: Uploaded[]; onPick: (f: File) => Promise<number> }) {
+  const [err, setErr] = useState<string | null>(null)
+  return (
+    <label className="field"><span>Watermark image *</span>
+      <input type="file" accept="image/png,image/jpeg" onChange={async (e) => { const f = e.target.files?.[0]; if (!f) return; try { setErr(null); await onPick(f) } catch (x) { setErr((x as Error).message) } }} />
+      {images.length > 0 && <small className="muted">Using {images[images.length - 1].name}</small>}
+      {err && <small className="err">{err}</small>}
+    </label>
   )
 }

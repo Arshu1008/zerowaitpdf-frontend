@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link, NavLink, useLocation } from 'react-router-dom'
-import { TOOLS, CATEGORY_LABEL, type Category } from '../tools'
+import { CATEGORIES, CATEGORY_LABEL, toolPath, toolsIn } from '../tools'
 
 export function Logo({ dark = false }: { dark?: boolean }) {
   return (
@@ -34,8 +34,13 @@ export default function Header() {
   const [mobile, setMobile] = useState(false)
   const loc = useLocation()
   useEffect(() => setMobile(false), [loc])
-  const convert = TOOLS.filter((t) => t.category === 'convert')
-  const cats = Object.keys(CATEGORY_LABEL) as Category[]
+  useEffect(() => {
+    if (!mobile) return
+    const prev = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    return () => { document.body.style.overflow = prev }
+  }, [mobile])
+  const from = toolsIn('from-pdf'), to = toolsIn('to-pdf')
 
   return (
     <header className="site-header">
@@ -46,14 +51,17 @@ export default function Header() {
           <NavLink className="navlink" to="/tools/split">Split PDF</NavLink>
           <NavLink className="navlink" to="/tools/compress">Compress PDF</NavLink>
           <Dropdown label="Convert PDF">
-            {convert.map((t) => <NavLink key={t.slug} to={`/tools/${t.slug}`}>{t.name}</NavLink>)}
+            <div className="menu2">
+              <div><h3>From PDF</h3>{from.map((t) => <NavLink key={t.slug} to={toolPath(t)}>{t.name}</NavLink>)}</div>
+              <div><h3>To PDF</h3>{to.map((t) => <NavLink key={t.slug} to={toolPath(t)}>{t.name}</NavLink>)}</div>
+            </div>
           </Dropdown>
           <Dropdown label="All PDF Tools">
             <div className="mega">
-              {cats.map((c) => (
+              {CATEGORIES.map((c) => (
                 <div key={c}>
                   <h3>{CATEGORY_LABEL[c]}</h3>
-                  {TOOLS.filter((t) => t.category === c).map((t) => <NavLink key={t.slug} to={`/tools/${t.slug}`}>{t.name}</NavLink>)}
+                  {toolsIn(c).map((t) => <NavLink key={t.slug} to={toolPath(t)}>{t.name}</NavLink>)}
                 </div>
               ))}
             </div>
@@ -63,7 +71,12 @@ export default function Header() {
       </div>
       {mobile && (
         <nav className="mobile-nav" aria-label="Mobile">
-          {TOOLS.map((t) => <NavLink key={t.slug} to={`/tools/${t.slug}`}>{t.name}</NavLink>)}
+          {CATEGORIES.map((c) => (
+            <section key={c} className="mn-group">
+              <h3>{CATEGORY_LABEL[c]}</h3>
+              <div className="mn-links">{toolsIn(c).map((t) => <NavLink key={t.slug} to={toolPath(t)}>{t.name}</NavLink>)}</div>
+            </section>
+          ))}
         </nav>
       )}
     </header>
